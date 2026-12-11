@@ -1,0 +1,341 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Cloud security incident response lab with CloudTrail, EventBridge, SNS and Lambda remediation.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives security alerts.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Existing VPC for the lab security group.
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Cloud Security Alerts
+      TopicName: !Sub '${AWS::StackName}-alerts'
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+      TopicArn: !Ref AlertTopic
+
+  LabBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        IgnorePublicAcls: false
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      Tags:
+        - Key: Purpose
+          Value: IncidentResponseLabOnly
+
+  LabSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lab security group for incident response testing
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Purpose
+          Value: IncidentResponseLabOnly
+
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireCloudTrailLogs
+            Status: Enabled
+            ExpirationInDays: 30
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+
+  CloudTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      S3BucketName: !Ref TrailBucket
+      EnableLogFileValidation: true
+      EventSelectors:
+        - IncludeManagementEvents: true
+          ReadWriteType: All
+
+  AlertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AlertPublishAndLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: '*'
+
+  S3PlaybookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3ContainmentAndLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketPolicy
+                  - s3:GetBucketAcl
+                  - s3:PutBucketAcl
+                  - s3:PutBucketPublicAccessBlock
+                Resource: !GetAtt LabBucket.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: '*'
+
+  SGPlaybookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SecurityGroupContainmentAndLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ec2:DescribeSecurityGroups, ec2:RevokeSecurityGroupIngress]
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: '*'
+
+  AlertFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt AlertRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref AlertTopic
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          sns = boto3.client('sns')
+          WATCHED = {'PutBucketPolicy','PutBucketAcl','PutBucketPublicAccessBlock','AuthorizeSecurityGroupIngress','CreateAccessKey','CreateLoginProfile','UpdateAssumeRolePolicy','AttachUserPolicy','PutUserPolicy','ConsoleLogin'}
+          def handler(event, context):
+              detail = event.get('detail', {})
+              name = detail.get('eventName', 'UnknownEvent')
+              if name not in WATCHED:
+                  return {'statusCode': 200, 'body': 'Event not selected'}
+              identity = detail.get('userIdentity', {})
+              msg = ('Cloud security alert\\nEvent: ' + name +
+                     '\\nIdentity: ' + str(identity.get('arn') or identity.get('principalId') or 'Unknown') +
+                     '\\nSource IP: ' + str(detail.get('sourceIPAddress', 'Unknown')) +
+                     '\\nRegion: ' + str(detail.get('awsRegion', 'Unknown')) +
+                     '\\nTime: ' + str(detail.get('eventTime', 'Unknown')) +
+                     '\\nRequest: ' + json.dumps(detail.get('requestParameters', {}), default=str)[:2500] +
+                     '\\nNext step: verify whether this activity was approved.')
+              sns.publish(TopicArn=os.environ['SNS_TOPIC_ARN'], Subject=('Cloud security alert: ' + name)[:100], Message=msg)
+              return {'statusCode': 200, 'body': 'Alert sent'}
+
+  S3PlaybookFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt S3PlaybookRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import json, boto3
+          s3 = boto3.client('s3')
+          def handler(event, context):
+              params = event.get('detail', {}).get('requestParameters') or {}
+              bucket = params.get('bucketName') or params.get('Bucket')
+              if not bucket:
+                  return {'statusCode': 400, 'body': 'Bucket name not found'}
+              try:
+                  policy = s3.get_bucket_policy(Bucket=bucket).get('Policy')
+                  if policy: print('Policy evidence:', policy[:4000])
+              except Exception as exc:
+                  code = getattr(exc, 'response', {}).get('Error', {}).get('Code', '')
+                  if code not in ('NoSuchBucketPolicy', 'NoSuchBucketPolicyException'):
+                      raise
+              s3.put_public_access_block(Bucket=bucket, PublicAccessBlockConfiguration={'BlockPublicAcls':True,'IgnorePublicAcls':True,'BlockPublicPolicy':True,'RestrictPublicBuckets':True})
+              acl = s3.get_bucket_acl(Bucket=bucket)
+              public_uris = {'http://acs.amazonaws.com/groups/global/AllUsers','http://acs.amazonaws.com/groups/global/AuthenticatedUsers'}
+              if any(g.get('Grantee',{}).get('URI') in public_uris for g in acl.get('Grants',[])):
+                  s3.put_bucket_acl(Bucket=bucket, ACL='private')
+              return {'statusCode': 200, 'body': json.dumps({'bucket':bucket,'action':'public access blocked'})}
+
+  SGPlaybookFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt SGPlaybookRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import json, boto3
+          ec2 = boto3.client('ec2')
+          SENSITIVE = {22,3389,3306,5432,1433,6379,27017}
+          def handler(event, context):
+              params = event.get('detail', {}).get('requestParameters') or {}
+              group = params.get('groupId')
+              if not group: return {'statusCode':400,'body':'Security group ID not found'}
+              groups = ec2.describe_security_groups(GroupIds=[group]).get('SecurityGroups', [])
+              if not groups: return {'statusCode':404,'body':'Security group not found'}
+              revoked = []
+              for p in groups[0].get('IpPermissions', []):
+                  start, end = p.get('FromPort'), p.get('ToPort')
+                  if start is None or end is None or not set(range(start,end+1)).intersection(SENSITIVE): continue
+                  ipv4 = [x for x in p.get('IpRanges',[]) if x.get('CidrIp') == '0.0.0.0/0']
+                  ipv6 = [x for x in p.get('Ipv6Ranges',[]) if x.get('CidrIpv6') == '::/0']
+                  if not ipv4 and not ipv6: continue
+                  revoke = {'IpProtocol':p.get('IpProtocol'),'FromPort':start,'ToPort':end}
+                  if ipv4: revoke['IpRanges'] = ipv4
+                  if ipv6: revoke['Ipv6Ranges'] = ipv6
+                  ec2.revoke_security_group_ingress(GroupId=group, IpPermissions=[revoke])
+                  revoked.append({'from':start,'to':end})
+              return {'statusCode':200,'body':json.dumps({'securityGroup':group,'revoked':revoked})}
+
+  AllowEventBridgeAlert:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AlertRule.Arn
+
+  AllowEventBridgeS3:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref S3PlaybookFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3PublicChangeRule.Arn
+
+  AllowEventBridgeSG:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SGPlaybookFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SGIngressRule.Arn
+
+  AlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Alert on selected security-sensitive CloudTrail API calls.
+      EventPattern:
+        source: [aws.s3, aws.ec2, aws.iam, aws.signin]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com, ec2.amazonaws.com, iam.amazonaws.com, signin.amazonaws.com]
+          eventName: [PutBucketPolicy, PutBucketAcl, PutBucketPublicAccessBlock, AuthorizeSecurityGroupIngress, CreateAccessKey, CreateLoginProfile, UpdateAssumeRolePolicy, AttachUserPolicy, PutUserPolicy, ConsoleLogin]
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt AlertFunction.Arn
+          Id: AlertLambda
+
+  S3PublicChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Invoke S3 containment after a bucket policy or ACL change.
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com]
+          eventName: [PutBucketPolicy, PutBucketAcl]
+          requestParameters:
+            bucketName: [!Ref LabBucket]
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt S3PlaybookFunction.Arn
+          Id: S3ContainmentLambda
+
+  SGIngressRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Invoke security group containment after ingress authorization.
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName: [AuthorizeSecurityGroupIngress]
+          requestParameters:
+            groupId: [!Ref LabSecurityGroup]
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt SGPlaybookFunction.Arn
+          Id: SGContainmentLambda
+
+Outputs:
+  LabBucketName:
+    Description: Test bucket name. Do not store real data here.
+    Value: !Ref LabBucket
+  LabSecurityGroupId:
+    Description: Test security group ID.
+    Value: !Ref LabSecurityGroup
+  AlertTopicArn:
+    Description: SNS topic ARN.
+    Value: !Ref AlertTopic
+  AlertFunctionName:
+    Value: !Ref AlertFunction
